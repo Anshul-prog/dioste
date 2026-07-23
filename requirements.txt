@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+websockets
+plivo
+deepgram-sdk
+anthropic
+elevenlabs
+supabase
+python-dotenv
