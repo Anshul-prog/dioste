@@ -111,6 +111,10 @@ class CallSession:
         self._send_lock = asyncio.Lock()
         self._closed = False
 
+        # Distinct media.track values seen from Plivo — logged once each so a
+        # live call confirms what Plivo actually sends (should only be "inbound").
+        self._tracks_seen: set = set()
+
     # ----------------------------------------------------------------- run
     async def run(self) -> None:
         # Parallel setup on connect: open Deepgram, confirm greeting cache, and
@@ -166,8 +170,20 @@ class CallSession:
 
         This runs regardless of whether the bot is speaking: we must keep
         listening while talking, or we could never detect a barge-in.
+
+        Defensive filter: only inbound (caller) audio may reach STT, so nothing
+        the bot plays back could ever trigger a false barge-in. Per Plivo's
+        protocol the server is only ever sent the inbound track anyway, so this
+        is belt-and-suspenders — and the one-time log confirms it on a live call.
         """
-        payload = (data.get("media") or {}).get("payload")
+        media = data.get("media") or {}
+        track = media.get("track")
+        if track not in self._tracks_seen:
+            self._tracks_seen.add(track)
+            logger.info("media track observed from Plivo: %r", track)
+        if track is not None and track != "inbound":
+            return  # never forward non-caller audio to STT
+        payload = media.get("payload")
         if not payload:
             return
         try:
@@ -185,23 +201,45 @@ class CallSession:
         try:
             async for event in self.stt.events():
                 etype = event["event"]
+                transcript = event.get("transcript", "")
+                logger.info(
+                    "deepgram event=%s bot_speaking=%s transcript=%r",
+                    etype,
+                    self.bot_speaking,
+                    transcript,
+                )
                 if etype in ("StartOfTurn", "Update", "EagerEndOfTurn"):
                     # Caller is producing speech. If the bot is mid-response,
                     # this is a barge-in. interrupt() is idempotent per turn.
                     if self.bot_speaking:
-                        await self.interrupt()
+                        await self.interrupt(reason=f"deepgram:{etype}")
                 elif etype == "EndOfTurn":
-                    await self._handle_user_turn(event["transcript"])
+                    await self._handle_user_turn(transcript)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.error("Deepgram loop error: %s", exc)
+        else:
+            # The events() generator ended = STT connection closed. Without it,
+            # no further turns are detected — the call goes silent (hypothesis 2).
+            logger.warning(
+                "deepgram event loop ended (STT connection closed) — "
+                "no further turn detection; call will be silent"
+            )
 
     # ------------------------------------------------------------ barge-in
-    async def interrupt(self) -> None:
+    async def interrupt(self, reason: str = "barge-in") -> None:
         """Cut the bot off: stop sending, cancel generation, flush playout."""
         if self.current_task is None or self.current_task.done():
             return
+        # This is the single most important event to see in a live-call log:
+        # exactly when, and why, the bot's audio was cut.
+        logger.info(
+            "INTERRUPT fired (%s) turn=%d gen=%d -> cutting bot audio",
+            reason,
+            self.turn_number,
+            self.generation,
+        )
         # Bumping the generation invalidates any forwarder still trying to send.
         self.generation += 1
         self.bot_speaking = False
@@ -211,11 +249,15 @@ class CallSession:
     async def _handle_user_turn(self, transcript: str) -> None:
         transcript = transcript.strip()
         if not transcript:
+            # An end-of-turn with no words (e.g. a noise/echo blip that Deepgram
+            # couldn't transcribe) produces no reply — a likely "silence" cause.
+            logger.info("end-of-turn with EMPTY transcript — no response generated")
             return
+        logger.info("caller turn finalized: %r", transcript)
         # If the bot is still finishing (no explicit barge-in fired), stop it so
         # we never run two responses at once.
         if self.current_task is not None and not self.current_task.done():
-            await self.interrupt()
+            await self.interrupt(reason="new-turn")
 
         caller_speech_end_at = _now()
         self.history.append({"role": "user", "content": transcript})
@@ -233,6 +275,7 @@ class CallSession:
         self.turn_number += 1
         turn_no = self.turn_number
         self.bot_speaking = True
+        logger.info("producing response for turn %d (gen=%d)", turn_no, gen)
 
         el = tts.ElevenLabsStream()
         bot_text_parts: list[str] = []
@@ -247,6 +290,7 @@ class CallSession:
                     break
                 if first_audio_at is None:
                     first_audio_at = _now()  # first real audio to the caller
+                    logger.info("first bot audio -> caller (turn %d)", turn_no)
                 await self._send_audio(gen, audio)
 
         try:
@@ -268,14 +312,24 @@ class CallSession:
             self.history.append(
                 {"role": "assistant", "content": " ".join(bot_text_parts)}
             )
+            logger.info(
+                "response complete (turn %d): %r", turn_no, " ".join(bot_text_parts)
+            )
         except asyncio.CancelledError:
             was_interrupted = True
+            logger.info("response INTERRUPTED (turn %d)", turn_no)
             # Keep the partial line in history so the model knows what it said.
             if bot_text_parts:
                 self.history.append(
                     {"role": "assistant", "content": " ".join(bot_text_parts)}
                 )
             raise
+        except Exception as exc:  # noqa: BLE001
+            # A provider error (ElevenLabs/Claude) here would otherwise vanish as
+            # an unretrieved task exception and present as unexplained silence.
+            logger.error(
+                "response FAILED (turn %d): %s", turn_no, exc, exc_info=True
+            )
         finally:
             self.bot_speaking = False
             if forward_task is not None and not forward_task.done():
@@ -298,19 +352,29 @@ class CallSession:
         """Stream the cached greeting to the caller (no LLM, no dead air)."""
         audio = tts.get_greeting_audio()
         if not audio:
+            logger.warning("no cached greeting audio — silent connect (dead air)")
             self.bot_speaking = False
             return
+        logger.info("greeting playback START (%d bytes, gen=%d)", len(audio), gen)
         self.bot_speaking = True
+        cut = False
         try:
             for frame in chunk_bytes(audio, _GREETING_FRAME):
                 if self.generation != gen:
+                    cut = True  # generation bumped => an interrupt cancelled us
                     break
                 await self._send_frame(frame)
                 await asyncio.sleep(0.02)  # pace at real time (20 ms/frame)
         except asyncio.CancelledError:
+            cut = True
             raise
         finally:
             self.bot_speaking = False
+            logger.info(
+                "greeting playback %s (gen=%d)",
+                "CUT OFF by interrupt" if cut else "completed normally",
+                gen,
+            )
 
     # ------------------------------------------------------- Plivo out
     async def _send_audio(self, gen: int, ulaw: bytes) -> None:
